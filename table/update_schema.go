@@ -584,7 +584,9 @@ func (u *UpdateSchema) updateColumn(path []string, update ColumnUpdate) error {
 		}
 	}
 
+	requiredAfterUpdate := field.Required
 	if update.Required.Valid {
+		requiredAfterUpdate = update.Required.Val
 		if field.Required != update.Required.Val {
 			if !u.allowIncompatibleChanges && update.Required.Val &&
 				(!isAdded || field.InitialDefault == nil) {
@@ -595,7 +597,7 @@ func (u *UpdateSchema) updateColumn(path []string, update ColumnUpdate) error {
 
 	if update.WriteDefault.Valid {
 		if update.WriteDefault.Val == nil {
-			if (field.Required || (update.Required.Valid && update.Required.Val)) && !u.allowIncompatibleChanges {
+			if requiredAfterUpdate && !u.allowIncompatibleChanges {
 				return fmt.Errorf("cannot change default value of required column to nil: %s", fullName)
 			}
 		} else {
@@ -633,6 +635,9 @@ func (u *UpdateSchema) updateColumn(path []string, update ColumnUpdate) error {
 		updatedField.Doc = update.Doc.Val
 	}
 	if isAdded {
+		if requiredAfterUpdate && updatedField.WriteDefault == nil && !u.allowIncompatibleChanges {
+			return fmt.Errorf("required added column has no write-default: %s", fullName)
+		}
 		// Added fields are appended after the visitor processes the base schema.
 		// Mutating the staged add avoids losing updates to a field the visitor
 		// never encounters in the original schema.

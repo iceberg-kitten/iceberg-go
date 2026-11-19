@@ -130,6 +130,37 @@ func TestUpdateSchemaRequiresDefaultForNewRequiredColumn(t *testing.T) {
 			Apply()
 		require.ErrorContains(t, err, "required column")
 	})
+
+	t.Run("must keep write default when becoming required", func(t *testing.T) {
+		txn := New([]string{"id"}, testMetadata, "", nil, nil).NewTransaction()
+		_, err := NewUpdateSchema(txn, true, false).
+			AddColumn([]string{"fresh"}, iceberg.PrimitiveTypes.String, "", false, iceberg.StringLiteral("unknown")).
+			UpdateColumn([]string{"fresh"}, ColumnUpdate{
+				WriteDefault: iceberg.Optional[iceberg.Literal]{Valid: true},
+			}).
+			UpdateColumn([]string{"fresh"}, ColumnUpdate{
+				Required: iceberg.Optional[bool]{Valid: true, Val: true},
+			}).
+			Apply()
+		require.ErrorContains(t, err, "required added column has no write-default")
+	})
+
+	t.Run("make optional and clear default together", func(t *testing.T) {
+		txn := New([]string{"id"}, testMetadata, "", nil, nil).NewTransaction()
+		schema, err := NewUpdateSchema(txn, true, false).
+			AddColumn([]string{"fresh"}, iceberg.PrimitiveTypes.String, "", true, iceberg.StringLiteral("unknown")).
+			UpdateColumn([]string{"fresh"}, ColumnUpdate{
+				Required:     iceberg.Optional[bool]{Valid: true, Val: false},
+				WriteDefault: iceberg.Optional[iceberg.Literal]{Valid: true},
+			}).
+			Apply()
+		require.NoError(t, err)
+		field, ok := schema.FindFieldByName("fresh")
+		require.True(t, ok)
+		require.False(t, field.Required)
+		require.Equal(t, "unknown", field.InitialDefault)
+		require.Nil(t, field.WriteDefault)
+	})
 }
 
 func TestUpdateSchemaAddedFieldValidation(t *testing.T) {
@@ -184,4 +215,39 @@ func TestUpdateSchemaCommittedAddedColumnChange(t *testing.T) {
 	field, ok := meta.CurrentSchema().FindFieldByName("fresh")
 	require.True(t, ok)
 	require.Equal(t, "committed", field.Doc)
+}
+
+func TestUpdateSchemaAddedNestedMoveRelativeToSibling(t *testing.T) {
+	t.Run("MoveAfter from AddColumn", func(t *testing.T) {
+		txn := New([]string{"id"}, testMetadata, "", nil, nil).NewTransaction()
+		schema, err := NewUpdateSchema(txn, true, false).
+			AddColumn([]string{"address", "country"}, iceberg.PrimitiveTypes.String, "", false, nil).
+			MoveAfter([]string{"address", "country"}, []string{"address", "city"}).
+			Apply()
+		require.NoError(t, err)
+		parent, ok := schema.FindFieldByName("address")
+		require.True(t, ok)
+		fields := parent.Type.(*iceberg.StructType).Fields()
+		require.Equal(t, []string{"city", "country", "zip"}, []string{fields[0].Name, fields[1].Name, fields[2].Name})
+	})
+
+	t.Run("MoveBefore from UnionByNameWith", func(t *testing.T) {
+		txn := New([]string{"id"}, testMetadata, "", nil, nil).NewTransaction()
+		incoming := iceberg.NewSchema(0, iceberg.NestedField{
+			ID: 4, Name: "address", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 5, Name: "city", Type: iceberg.PrimitiveTypes.String},
+				iceberg.NestedField{ID: 6, Name: "zip", Type: iceberg.PrimitiveTypes.String},
+				iceberg.NestedField{ID: 7, Name: "country", Type: iceberg.PrimitiveTypes.String},
+			),
+		})
+		schema, err := NewUpdateSchema(txn, true, false).
+			UnionByNameWith(incoming).
+			MoveBefore([]string{"address", "country"}, []string{"address", "zip"}).
+			Apply()
+		require.NoError(t, err)
+		parent, ok := schema.FindFieldByName("address")
+		require.True(t, ok)
+		fields := parent.Type.(*iceberg.StructType).Fields()
+		require.Equal(t, []string{"city", "country", "zip"}, []string{fields[0].Name, fields[1].Name, fields[2].Name})
+	})
 }
