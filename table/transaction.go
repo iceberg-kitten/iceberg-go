@@ -1666,12 +1666,11 @@ func WithoutAutoNameMapping() WriteOption {
 	}
 }
 
-// WithoutDuplicateCheck disables the duplicate file path check against
-// existing data files in the current snapshot. By default, [Transaction.AddDataFiles]
-// scans all manifests to ensure no file being added already exists in the
-// table. For tables with many manifests this scan can be expensive because
-// each manifest must be read from storage. Use this option when the caller
-// can guarantee that the files being added are not already in the table.
+// WithoutDuplicateCheck disables both the existing-snapshot scan and the
+// concurrent-path validation on commit retries for [Transaction.AddDataFiles].
+// The snapshot scan reads manifests from storage and can be expensive on
+// large tables. Only use this option when the caller guarantees that file
+// paths are unique, including relative to concurrent writers.
 func WithoutDuplicateCheck() WriteOption {
 	return func(cfg *dataFileCfg) {
 		cfg.skipDuplicateCheck = true
@@ -1788,6 +1787,15 @@ func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.Data
 	updates, reqs, err := appendFiles.commit(ctx)
 	if err != nil {
 		return err
+	}
+
+	if !cfg.skipDuplicateCheck {
+		// The initial snapshot scan cannot see files added by another writer
+		// after staging. Reject collisions that remain live on OCC retries.
+		// setToAdd is an immutable copy of the caller's data file paths.
+		t.addValidator(func(cc *conflictContext) error {
+			return validateNoConcurrentDuplicateDataPaths(cc, setToAdd, "AddDataFiles")
+		})
 	}
 
 	return t.apply(updates, reqs)

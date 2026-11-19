@@ -646,6 +646,63 @@ func validateNoConcurrentDVs(cc *conflictContext, targets map[string]struct{}, h
 	})
 }
 
+// validateNoConcurrentDuplicateDataPaths rejects paths added by another writer
+// that remain live on the refreshed branch head. Concurrent snapshots are
+// visited newest first: a later deletion releases a path for reuse, while a
+// later re-addition restores the collision. Only paths supplied by the caller
+// are checked; inherited base paths must be checked at staging time.
+func validateNoConcurrentDuplicateDataPaths(cc *conflictContext, addedPaths map[string]struct{}, operation string) error {
+	if cc == nil || len(addedPaths) == 0 || len(cc.concurrent) == 0 {
+		return nil
+	}
+
+	unresolved := make(map[string]struct{}, len(addedPaths))
+	for path := range addedPaths {
+		unresolved[path] = struct{}{}
+	}
+
+	for _, snap := range cc.concurrent {
+		if len(unresolved) == 0 {
+			break
+		}
+
+		// Resolve each candidate path against the newest snapshot that changed
+		// it. Prefer ADDED if a malformed snapshot contains both statuses for
+		// the same path, failing closed on an ambiguous live-file state.
+		changes := make(map[string]iceberg.ManifestEntryStatus)
+		if err := cc.forEachChangedEntryInSnapshot(snap, iceberg.ManifestContentData,
+			func(_ Snapshot, entry iceberg.ManifestEntry) error {
+				path := entry.DataFile().FilePath()
+				if _, ok := unresolved[path]; !ok {
+					return nil
+				}
+
+				switch entry.Status() {
+				case iceberg.EntryStatusADDED:
+					changes[path] = iceberg.EntryStatusADDED
+				case iceberg.EntryStatusDELETED:
+					if _, added := changes[path]; !added {
+						changes[path] = iceberg.EntryStatusDELETED
+					}
+				}
+
+				return nil
+			}); err != nil {
+			return err
+		}
+
+		for path, status := range changes {
+			delete(unresolved, path)
+			if status == iceberg.EntryStatusADDED {
+				return fmt.Errorf("%w: snapshot %d added data file %q already added by %s",
+					ErrDuplicateDataFiles, snap.SnapshotID, path, operation)
+			}
+		}
+	}
+
+	return nil
+}
+
 // headDataFiles returns the paths in referenced that a delete staged next must still
 // find live on the branch head when the transaction commits (validateDataFilesExist).
 // It replays, oldest first, the data files added and removed by the staged snapshots
