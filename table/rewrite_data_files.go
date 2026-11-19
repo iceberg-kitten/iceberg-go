@@ -23,7 +23,6 @@ import (
 	"fmt"
 	iofs "io/fs"
 	"iter"
-	"log/slog"
 	"maps"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -595,6 +594,21 @@ func ExecuteCompactionGroup(ctx context.Context, tbl *Table, group CompactionTas
 		}
 	}
 
+	// Every existing non-null row ID must survive a physical rewrite. The
+	// current writer cannot safely combine files with inherited row IDs and
+	// files without lineage: dropping the metadata would reassign IDs to
+	// existing rows. Fail before any input or output files are opened.
+	preserveLineage := tbl.metadata.FormatVersion() >= 3 && allTasksHaveRowLineage(group.Tasks)
+	if tbl.metadata.FormatVersion() >= 3 && !preserveLineage {
+		for _, task := range group.Tasks {
+			if task.FirstRowID != nil {
+				return CompactionGroupResult{}, fmt.Errorf(
+					"%w: compaction group %q mixes files with and without row lineage; split the group before rewriting",
+					ErrInvalidOperation, group.PartitionKey)
+			}
+		}
+	}
+
 	cfg := compactionGroupConfig{}
 	for _, opt := range opts {
 		opt(&cfg)
@@ -613,36 +627,8 @@ func ExecuteCompactionGroup(ctx context.Context, tbl *Table, group CompactionTas
 		scanOpts = append(scanOpts, WithArrowBatchSize(cfg.arrowBatchSize))
 	}
 
-	// Preserve row lineage only when every source file in the group carries
-	// it. A mixed group (some files with FirstRowID, some without — e.g.
-	// legacy files on a v3 table) would otherwise produce one output where
-	// post-lineage rows have explicit _row_id values and pre-lineage rows
-	// have nulls, which violates the per-file uniqueness/coverage
-	// invariant the v3 spec requires. Row IDs are assigned lazily during
-	// the first v3 manifest-list write after a v1/v2->v3 upgrade, so mixed
-	// groups are expected during migration; for now we degrade gracefully
-	// and do not preserve lineage for the surviving rows.
-	preserveLineage := tbl.metadata.FormatVersion() >= 3 && allTasksHaveRowLineage(group.Tasks)
 	if preserveLineage {
 		scanOpts = append(scanOpts, WithRowLineage())
-	} else if tbl.metadata.FormatVersion() >= 3 {
-		// Drop lineage for the whole mixed group. Warn only when at least one
-		// source file already carried lineage; all-legacy groups fall through
-		// silently because there is no lineage to lose.
-		var lineageFiles, legacyFiles int
-		for _, t := range group.Tasks {
-			if t.FirstRowID != nil {
-				lineageFiles++
-			} else {
-				legacyFiles++
-			}
-		}
-		if lineageFiles > 0 {
-			slog.Warn("compaction group has mixed row lineage; dropping _row_id on output",
-				"partition_key", group.PartitionKey,
-				"lineage_files", lineageFiles,
-				"legacy_files", legacyFiles)
-		}
 	}
 
 	arrowSchema, records, err := strategy.records(ctx, tbl.Scan(scanOpts...), group.Tasks)
