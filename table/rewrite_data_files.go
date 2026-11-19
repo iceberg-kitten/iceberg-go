@@ -576,7 +576,8 @@ func ExecuteCompactionGroup(ctx context.Context, tbl *Table, group CompactionTas
 	}
 
 	seenFiles := make(map[string]struct{}, len(group.Tasks))
-	for _, task := range group.Tasks {
+	var firstPartitionKey, firstFilePath string
+	for i, task := range group.Tasks {
 		if task.File == nil {
 			return CompactionGroupResult{}, fmt.Errorf("%w: compaction task has no data file", ErrInvalidOperation)
 		}
@@ -585,6 +586,18 @@ func ExecuteCompactionGroup(ctx context.Context, tbl *Table, group CompactionTas
 			return CompactionGroupResult{}, fmt.Errorf("%w: compaction group contains duplicate data file %q", ErrInvalidOperation, path)
 		}
 		seenFiles[path] = struct{}{}
+
+		// Compaction uses a clustered writer and assumes one partition per
+		// group. Validate this even for groups supplied without the planner.
+		partitionKey := iceberginternal.PartitionBucketKey(
+			task.File.SpecID(), iceberginternal.BorrowedDataFilePartition(task.File))
+		if i == 0 {
+			firstPartitionKey, firstFilePath = partitionKey, path
+		} else if partitionKey != firstPartitionKey {
+			return CompactionGroupResult{}, fmt.Errorf(
+				"%w: compaction group contains files from different partitions or specs: %q and %q",
+				ErrInvalidOperation, firstFilePath, path)
+		}
 
 		fileSize := task.File.FileSizeBytes()
 		if task.Start != 0 || task.Length < 0 || (task.Length > 0 && task.Length != fileSize) {

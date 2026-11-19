@@ -183,6 +183,40 @@ func TestDecideDeadEqualityDeletesWithSpecs_Predicate(t *testing.T) {
 // only emits each dead eq-delete file once even if the same path
 // appears in multiple manifest entries (post manifest-merging this
 // can happen).
+// An unrelated partition must not keep a dead equality delete alive just
+// because the two textual partition keys collide at a field separator.
+func TestDecideDeadEqualityDeletesWithSpecs_DelimitedPartitions(t *testing.T) {
+	specs := compactionTestSpecs()
+	spec := iceberg.NewPartitionSpecID(4,
+		iceberg.PartitionField{
+			SourceIDs: []int{1}, FieldID: 1000, Name: "first",
+			Transform: iceberg.IdentityTransform{},
+		},
+		iceberg.PartitionField{
+			SourceIDs: []int{2}, FieldID: 1001, Name: "second",
+			Transform: iceberg.IdentityTransform{},
+		},
+	)
+	specs[4] = spec
+
+	target := map[int]any{1000: "a;1001=b", 1001: "c"}
+	unrelated := map[int]any{1000: "a", 1001: "b;1001=c"}
+	survey := compaction.NewSurvivorSurvey()
+	survey.AddSurvivorWithSpec(4, unrelated, 1)
+	entry := makeEqDeleteEntry(t, spec, target, 5, "/eq.parquet")
+
+	dead, err := compaction.DecideDeadEqualityDeletesWithSpecs(
+		survey, []iceberg.ManifestEntry{entry}, specs)
+	require.NoError(t, err)
+	require.Len(t, dead, 1, "only another partition survives, so this delete is dead")
+
+	survey.AddSurvivorWithSpec(4, target, 3)
+	dead, err = compaction.DecideDeadEqualityDeletesWithSpecs(
+		survey, []iceberg.ManifestEntry{entry}, specs)
+	require.NoError(t, err)
+	assert.Empty(t, dead, "an applicable surviving data file keeps the delete alive")
+}
+
 func TestDecideDeadEqualityDeletesWithSpecs_DedupesByPath(t *testing.T) {
 	specs := compactionTestSpecs()
 	survey := compaction.NewSurvivorSurvey()

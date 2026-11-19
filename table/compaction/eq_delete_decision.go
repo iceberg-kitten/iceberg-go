@@ -20,8 +20,6 @@ package compaction
 import (
 	"fmt"
 	"math"
-	"slices"
-	"strconv"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/internal"
@@ -223,8 +221,8 @@ func DecideDeadEqualityDeletesWithSpecs(
 	return dead, nil
 }
 
-// partitionMatchKey returns a deterministic key for a partition tuple without
-// a spec ID. It is used only by the conservative compatibility API.
+// partitionMatchKey returns a deterministic key for the conservative
+// compatibility API, which has no partition spec ID.
 func partitionMatchKey(part map[int]any) string {
 	if len(part) == 0 {
 		return ""
@@ -233,66 +231,18 @@ func partitionMatchKey(part map[int]any) string {
 	return string(appendPartitionTuple(nil, part))
 }
 
-// partitionBucketKey returns a deterministic string key for a
-// (specID, partition) tuple. Used by the planner to group tasks for
-// bin-packing — different specs must NOT mix because a compacted
-// output file inherits a single spec.
+// Partition identities are shared with the table-level compaction executor so
+// planner grouping, survivor surveys, and executor validation use one encoding.
 func partitionBucketKey(specID int32, part map[int]any) string {
-	if len(part) == 0 {
-		return fmt.Sprintf("%d:_", specID)
-	}
-
-	return partitionBucketKeyFromTuple(specID, appendPartitionTuple(nil, part))
+	return internal.PartitionBucketKey(specID, part)
 }
 
 func partitionBucketKeyFromTuple(specID int32, tuple []byte) string {
-	key := make([]byte, 0, len(tuple)+12)
-	key = strconv.AppendInt(key, int64(specID), 10)
-	key = append(key, ':')
-
-	return string(append(key, tuple...))
+	return internal.PartitionBucketKeyFromTuple(specID, tuple)
 }
 
-// appendPartitionTuple emits the sorted "id=value;" tuple into dst.
-// Caller is responsible for any leading prefix (e.g. specID).
 func appendPartitionTuple(dst []byte, part map[int]any) []byte {
-	var inlineIDs [8]int
-	ids := inlineIDs[:0]
-	if len(part) > len(inlineIDs) {
-		ids = make([]int, 0, len(part))
-	}
-	for id := range part {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-
-	if cap(dst) == 0 && len(part) != 0 {
-		dst = make([]byte, 0, len(part)*16)
-	}
-	for _, id := range ids {
-		dst = strconv.AppendInt(dst, int64(id), 10)
-		dst = append(dst, '=')
-		// Match fmt's %v output exactly; these partition keys are externally visible.
-		switch value := part[id].(type) {
-		case nil:
-			dst = append(dst, "<nil>"...)
-		case string:
-			dst = append(dst, value...)
-		case int32:
-			dst = strconv.AppendInt(dst, int64(value), 10)
-		case iceberg.Date:
-			dst = strconv.AppendInt(dst, int64(value), 10)
-		case int64:
-			dst = strconv.AppendInt(dst, value, 10)
-		case bool:
-			dst = strconv.AppendBool(dst, value)
-		default:
-			dst = fmt.Append(dst, value)
-		}
-		dst = append(dst, ';')
-	}
-
-	return dst
+	return internal.AppendPartitionTuple(dst, part)
 }
 
 func updatePartitionMinSeq(partitions map[string]int64, key string, seq int64) {

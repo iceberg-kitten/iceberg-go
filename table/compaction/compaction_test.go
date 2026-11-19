@@ -626,6 +626,41 @@ func TestPlanCompaction_OversizedWithDeletesCompacted(t *testing.T) {
 	assert.Equal(t, 5, plan.Groups[0].DeleteFileCount)
 }
 
+// Two different string tuples used to produce the same "id=value;" key.
+// Mixing them breaks the executor's single-partition clustering contract.
+func TestPlanCompaction_DelimitedPartitionValuesNeverMix(t *testing.T) {
+	cfg := compaction.Config{
+		TargetFileSizeBytes: 100 * 1024 * 1024,
+		MinFileSizeBytes:    75 * 1024 * 1024,
+		MaxFileSizeBytes:    180 * 1024 * 1024,
+		MinInputFiles:       2,
+		DeleteFileThreshold: 5,
+		PackingLookback:     compaction.DefaultPackingLookback,
+	}
+
+	a := map[int]any{1000: "a;1001=b", 1001: "c"}
+	b := map[int]any{1000: "a", 1001: "b;1001=c"}
+	tasks := []table.FileScanTask{
+		makeTask(newPartitionedDataFile("a-1.parquet", 10, a), 0, 0),
+		makeTask(newPartitionedDataFile("b-1.parquet", 10, b), 0, 0),
+		makeTask(newPartitionedDataFile("a-2.parquet", 10, a), 0, 0),
+		makeTask(newPartitionedDataFile("b-2.parquet", 10, b), 0, 0),
+	}
+
+	plan, err := cfg.PlanCompaction(tasks)
+	require.NoError(t, err)
+	require.Len(t, plan.Groups, 2)
+	assert.NotEqual(t, plan.Groups[0].PartitionKey, plan.Groups[1].PartitionKey)
+
+	for _, group := range plan.Groups {
+		require.Len(t, group.Tasks, 2)
+		firstPartition := group.Tasks[0].File.Partition()
+		for _, task := range group.Tasks[1:] {
+			assert.Equal(t, firstPartition, task.File.Partition())
+		}
+	}
+}
+
 func TestPlanCompaction_MultiplePartitions(t *testing.T) {
 	cfg := compaction.Config{
 		TargetFileSizeBytes: 100 * 1024 * 1024,
