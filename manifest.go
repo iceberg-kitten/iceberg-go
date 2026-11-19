@@ -18,6 +18,7 @@
 package iceberg
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -774,6 +775,43 @@ func newManifestReader(
 	if content != file.ManifestContent() {
 		return nil, fmt.Errorf("manifest file's 'content' metadata indicates %q, but entry from manifest list indicates %q",
 			content.String(), file.ManifestContent().String())
+	}
+
+	// The manifest list supplies the partition spec used for pruning and
+	// matching delete files. Validate its ID against the manifest header
+	// before returning any entries, even for projected scan readers. Otherwise
+	// an inconsistent header can cause a file to be evaluated under the wrong
+	// spec and silently omit matching rows.
+	//
+	// V1 manifests may omit both IDs. A v2/v3 list can also carry an older v1
+	// manifest, so only require these fields when the embedded version is v2+.
+	if formatVersion >= 2 {
+		for _, required := range []struct {
+			key       string
+			jsonStart byte
+			kind      string
+		}{
+			{"schema", '{', "object"},
+			{"partition-spec", '[', "array"},
+		} {
+			value := bytes.TrimSpace(metadata[required.key])
+			if len(value) == 0 {
+				return nil, fmt.Errorf("manifest file's '%s' metadata is required for format version %d",
+					required.key, formatVersion)
+			}
+			if !json.Valid(value) || value[0] != required.jsonStart {
+				return nil, fmt.Errorf("manifest file's '%s' metadata is invalid: expected a JSON %s",
+					required.key, required.kind)
+			}
+		}
+
+		header := &ManifestReader{rd: rd, file: file}
+		if _, err := header.SchemaID(); err != nil {
+			return nil, err
+		}
+		if _, err := header.PartitionSpecID(); err != nil {
+			return nil, err
+		}
 	}
 
 	isFallback := false
