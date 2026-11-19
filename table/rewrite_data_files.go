@@ -157,11 +157,11 @@ type CompactionGroupResult struct {
 	// NewDataFiles are the consolidated outputs the worker wrote.
 	NewDataFiles []iceberg.DataFile
 
-	// SafePosDeletes are position-delete files referenced by tasks in
-	// this group whose target data file is being rewritten, computed
-	// via [CollectSafePositionDeletes]. Partial-progress callers must
-	// re-check them against the complete commit batch before expunging
-	// them because one file can reference data files in multiple groups.
+	// SafePosDeletes are candidate position-delete files referenced by
+	// tasks in this group, computed via [CollectSafePositionDeletes].
+	// One file can delete rows in multiple groups. [RewriteFiles.ApplyResult]
+	// rechecks these candidates against all surviving files before removal.
+	// Other coordinators must perform the same whole-batch check.
 	SafePosDeletes []iceberg.DataFile
 
 	// SafeDeletionVectors are deletion vectors attached to tasks in this
@@ -1112,19 +1112,12 @@ func (d *deletesSincePlanning) validate(ctx context.Context, current Metadata, f
 // (which needs partition-wide visibility, not just the task scope).
 // Deletion vectors will be handled when DV read support lands.
 //
-// Caller contract: every data file referenced by a returned pos-delete
-// must be in the caller's rewrite set across the entire commit.
-// This function only sees one group's tasks, but a pos-delete file
-// can reference data files across multiple groups (the planner
-// bin-packs within a partition via [compaction.Config.PlanCompaction]
-// and skips files via MinInputFiles). If a pos-delete is reported safe
-// by one group but references a still-live data file in another group
-// — or a file the planner skipped — committing only this group's
-// rewrite would orphan the still-live data file's deletes. Coordinators
-// that aggregate multiple groups into one rewrite snapshot are
-// responsible for re-checking against the full set of rewritten paths,
-// or for moving this computation leader-side once worker outputs have
-// aggregated.
+// This function only sees one group's tasks. A position-delete file
+// can reference data files across multiple groups, including files not
+// selected for compaction. Its result is therefore a candidate list,
+// not proof that each delete is safe to expunge. [RewriteFiles.ApplyResult]
+// rechecks those candidates leader-side against all rewritten paths and
+// surviving data files. Other coordinators must do the same.
 //
 // [ExecuteCompactionGroup] calls this internally to populate
 // [CompactionGroupResult.SafePosDeletes]. It is kept exported for
