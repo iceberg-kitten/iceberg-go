@@ -147,10 +147,10 @@ var ErrCommitDiverged = errors.New("commit diverged: base snapshot is no longer 
 // a new transaction built from a reloaded table may succeed.
 var ErrConflictingDataFiles = fmt.Errorf("%w: concurrent data files added", ErrCommitFailed)
 
-// ErrDuplicateDataFiles is returned when a RowDelta adds the same data file
-// path twice or when a retry finds a concurrent addition of that path still
-// live. It does not wrap ErrCommitFailed: refreshing the table alone cannot
-// resolve a collision. The caller must use a different data file path.
+// ErrDuplicateDataFiles is returned when an add operation finds a duplicate
+// data file path, including a concurrent addition that is still live on retry.
+// It does not wrap ErrCommitFailed: refreshing the table alone cannot resolve
+// the collision. The caller must use a different data file path.
 var ErrDuplicateDataFiles = errors.New("duplicate data file path")
 
 // ErrConflictingDeleteFiles is returned when a concurrent commit added
@@ -543,6 +543,61 @@ func (c *conflictContext) forEachChangedEntryInSnapshot(
 	return c.forEachEntryInSnapshot(snap, content, func(status iceberg.ManifestEntryStatus) bool {
 		return status == iceberg.EntryStatusADDED || status == iceberg.EntryStatusDELETED
 	}, visit)
+}
+
+// validateNoConcurrentDuplicateDataPaths rejects paths added by another writer
+// since the transaction's base snapshot when they are still live. Walk newest
+// first: a later deletion makes a path available again. Looking only at
+// changed manifest entries avoids rereading the entire base snapshot.
+func validateNoConcurrentDuplicateDataPaths(cc *conflictContext, paths map[string]struct{}, operation string) error {
+	if cc == nil || len(paths) == 0 || len(cc.concurrent) == 0 {
+		return nil
+	}
+
+	unresolved := make(map[string]struct{}, len(paths))
+	for path := range paths {
+		unresolved[path] = struct{}{}
+	}
+
+	for _, snap := range cc.concurrent {
+		if len(unresolved) == 0 {
+			break
+		}
+
+		// Treat an ambiguous add-and-delete in the same snapshot as live,
+		// independent of the order of its manifest entries.
+		changes := make(map[string]iceberg.ManifestEntryStatus)
+		if err := cc.forEachChangedEntryInSnapshot(snap, iceberg.ManifestContentData,
+			func(_ Snapshot, entry iceberg.ManifestEntry) error {
+				path := entry.DataFile().FilePath()
+				if _, ok := unresolved[path]; !ok {
+					return nil
+				}
+
+				switch entry.Status() {
+				case iceberg.EntryStatusADDED:
+					changes[path] = iceberg.EntryStatusADDED
+				case iceberg.EntryStatusDELETED:
+					if _, added := changes[path]; !added {
+						changes[path] = iceberg.EntryStatusDELETED
+					}
+				}
+
+				return nil
+			}); err != nil {
+			return err
+		}
+
+		for path, status := range changes {
+			delete(unresolved, path)
+			if status == iceberg.EntryStatusADDED {
+				return fmt.Errorf("%w: snapshot %d added data file %q already added by %s",
+					ErrDuplicateDataFiles, snap.SnapshotID, path, operation)
+			}
+		}
+	}
+
+	return nil
 }
 
 // validateDataFilesExist verifies that every file path in

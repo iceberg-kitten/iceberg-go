@@ -177,6 +177,25 @@ func (t *Transaction) apply(updates []Update, reqs []Requirement) error {
 	return t.applyLocked(updates, reqs)
 }
 
+// applyWithValidator installs a conflict check only after staging succeeds.
+// Hold the transaction lock across both steps so Commit cannot miss the check.
+func (t *Transaction) applyWithValidator(updates []Update, reqs []Requirement, validator conflictValidatorFunc) error {
+	if err := t.checkNotNil(); err != nil {
+		return err
+	}
+	t.mx.Lock()
+	defer t.mx.Unlock()
+
+	if err := t.applyLocked(updates, reqs); err != nil {
+		return err
+	}
+	if validator != nil {
+		t.validators = append(t.validators, validator)
+	}
+
+	return nil
+}
+
 // The caller must hold t.mx.
 func (t *Transaction) applyLocked(updates []Update, reqs []Requirement) error {
 	meta, err := t.txnMeta()
@@ -1790,7 +1809,16 @@ func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.Data
 		return err
 	}
 
-	return t.apply(updates, reqs)
+	// A writer may add one of these paths after the planning-snapshot check.
+	// Inspect concurrent snapshots on retries before replaying the append.
+	var validator conflictValidatorFunc
+	if !cfg.skipDuplicateCheck {
+		validator = func(cc *conflictContext) error {
+			return validateNoConcurrentDuplicateDataPaths(cc, setToAdd, "AddDataFiles")
+		}
+	}
+
+	return t.applyWithValidator(updates, reqs, validator)
 }
 
 // ReplaceDataFiles replaces files using pre-built DataFile objects.
@@ -2423,6 +2451,8 @@ func WithAddDataFilesByPathPartitionValues(values map[string]map[int]any) AddDat
 // Unlike AddDataFiles, it opens each file to read its schema and statistics.
 // Use WithAddDataFilesByPathPartitionValues for partition transforms whose
 // values cannot be inferred from column statistics (for example, bucket[N]).
+// When ignoreDuplicates is false, the path check also runs against concurrent
+// commits on retry. Passing true skips both checks; callers must ensure uniqueness.
 func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string, snapshotProps iceberg.Properties, ignoreDuplicates bool, opts ...AddDataFilesByPathOption) error {
 	meta, err := t.txnMeta()
 	if err != nil {
@@ -2510,7 +2540,16 @@ func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string
 		return err
 	}
 
-	return t.apply(updates, reqs)
+	// The initial check runs against the planning snapshot. On a commit retry
+	// the catalog head may have advanced, so recheck paths still live there.
+	var validator conflictValidatorFunc
+	if !ignoreDuplicates {
+		validator = func(cc *conflictContext) error {
+			return validateNoConcurrentDuplicateDataPaths(cc, set, "AddDataFilesByPath")
+		}
+	}
+
+	return t.applyWithValidator(updates, reqs, validator)
 }
 
 // OverwriteTable overwrites the table data using an Arrow Table.
