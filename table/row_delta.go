@@ -48,8 +48,9 @@ import (
 //   - Position deletes: referenced data files must still be reachable
 //     from the current branch head (validateDataFilesExist), unless
 //     this delta or an operation staged before it in the transaction adds them.
-//   - Data additions: on retries, reject paths added by concurrent snapshots
-//     that are still live. A later concurrent deletion resolves the path.
+//   - Data additions: reject paths already live in the staged branch snapshot.
+//     On retries, reject concurrently added paths that remain live; a later
+//     concurrent deletion resolves the collision.
 //   - Equality deletes under write.delete.isolation-level=serializable
 //     (the default): concurrent data files in the same partition(s) as
 //     the equality deletes are rejected. For partitioned tables an
@@ -155,8 +156,8 @@ func (rd *RowDelta) RemoveDeletes(files ...iceberg.DataFile) *RowDelta {
 // current snapshot, if the delta would leave two live deletion vectors
 // on one data file (a replacement added while the superseded live DV is not
 // removed, or two added replacements for one data file), if an added data
-// file path is repeated in this delta or remains live after a concurrent
-// snapshot adds it during retry (ErrDuplicateDataFiles), if a position delete
+// file path is repeated, already live in the staged snapshot, or remains live
+// after a concurrent addition during retry (ErrDuplicateDataFiles), if a position delete
 // references a data file that an earlier transaction operation removed
 // (ErrDataFilesMissing), or if the table format version does not support
 // delete files.
@@ -270,6 +271,24 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 	wfs, err := requireWriteFileIO(fs)
 	if err != nil {
 		return err
+	}
+
+	// A duplicate path inherited from the base or an earlier staged operation
+	// would leave multiple live entries in the resulting snapshot. Check the
+	// branch being written, not necessarily main. Concurrent additions are
+	// checked separately by the retry validator below.
+	if len(seenDataFilePaths) > 0 {
+		if snapshot := rd.txn.planningSnapshot(meta); snapshot != nil {
+			for df, err := range snapshot.dataFiles(ctx, fs, nil) {
+				if err != nil {
+					return fmt.Errorf("checking RowDelta paths against live data files: %w", err)
+				}
+				if _, ok := seenDataFilePaths[df.FilePath()]; ok {
+					return fmt.Errorf("%w: RowDelta adds data file %q already live in snapshot %d",
+						ErrDuplicateDataFiles, df.FilePath(), snapshot.SnapshotID)
+				}
+			}
+		}
 	}
 
 	referenced, err := rd.txn.headDataFiles(ctx, fs, rd.referencedDataFiles(), rd.dataFiles)
@@ -792,62 +811,15 @@ func (rd *RowDelta) validate(cc *conflictContext, referenced []string) error {
 	return nil
 }
 
-// validateNoConcurrentDuplicateDataPaths rejects data paths this RowDelta adds
-// when a concurrent snapshot added the same path and it remains live on the
-// refreshed branch head. Snapshots and their changed manifest entries are
-// examined newest first, so a later concurrent deletion resolves the path
-// without reporting a conflict. This avoids scanning data files inherited from
-// the transaction's base snapshot.
+// validateNoConcurrentDuplicateDataPaths checks this delta's captured paths
+// against concurrent changes to the branch on an optimistic commit retry.
 func (rd *RowDelta) validateNoConcurrentDuplicateDataPaths(cc *conflictContext) error {
-	if len(rd.dataFiles) == 0 || len(cc.concurrent) == 0 {
-		return nil
-	}
-
-	unresolved := make(map[string]struct{}, len(rd.dataFiles))
+	paths := make(map[string]struct{}, len(rd.dataFiles))
 	for _, f := range rd.dataFiles {
-		unresolved[f.FilePath()] = struct{}{}
+		paths[f.FilePath()] = struct{}{}
 	}
 
-	for _, snap := range cc.concurrent {
-		if len(unresolved) == 0 {
-			break
-		}
-
-		// Resolve each candidate path against the newest snapshot that changed
-		// it. Prefer ADDED if a malformed snapshot contains both statuses for
-		// the same path, failing closed on an ambiguous live-file state.
-		changes := make(map[string]iceberg.ManifestEntryStatus)
-		if err := cc.forEachChangedEntryInSnapshot(snap, iceberg.ManifestContentData,
-			func(_ Snapshot, entry iceberg.ManifestEntry) error {
-				path := entry.DataFile().FilePath()
-				if _, ok := unresolved[path]; !ok {
-					return nil
-				}
-
-				switch entry.Status() {
-				case iceberg.EntryStatusADDED:
-					changes[path] = iceberg.EntryStatusADDED
-				case iceberg.EntryStatusDELETED:
-					if _, added := changes[path]; !added {
-						changes[path] = iceberg.EntryStatusDELETED
-					}
-				}
-
-				return nil
-			}); err != nil {
-			return err
-		}
-
-		for path, status := range changes {
-			delete(unresolved, path)
-			if status == iceberg.EntryStatusADDED {
-				return fmt.Errorf("%w: snapshot %d added data file %q already added by RowDelta",
-					ErrDuplicateDataFiles, snap.SnapshotID, path)
-			}
-		}
-	}
-
-	return nil
+	return validateNoConcurrentDuplicateDataPaths(cc, paths, "RowDelta")
 }
 
 // validateNoConcurrentReplacedDVs enforces the v3 single-live-DV invariant on

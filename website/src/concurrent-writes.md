@@ -40,9 +40,11 @@ state. A failed validation surfaces as one of:
   not live, so retrying the same delete cannot succeed. Rebuild the delete
   against the current table. When `Transaction.Commit` returns it, the error
   also matches `ErrTransactionUnusable`.
-- `table.ErrDuplicateDataFiles` — terminal for the requested paths. A
-  `RowDelta` rejects repeated paths during staging and checks whether a
-  concurrent commit added any of its paths that are still live on retry.
+- `table.ErrDuplicateDataFiles` — terminal for the requested paths.
+  `RowDelta` rejects repeated paths and paths already live in the staged
+  snapshot. `AddDataFiles` rejects already-live paths by default. Both
+  reject concurrently added paths that remain live on retry. For
+  `AddDataFiles`, `WithoutDuplicateCheck` opts out of both checks.
   A retry collision also matches `ErrTransactionUnusable`. Use distinct
   paths in a new operation.
 - `table.ErrTransactionUnusable` — this transaction can't be committed again.
