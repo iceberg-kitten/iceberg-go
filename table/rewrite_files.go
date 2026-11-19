@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"reflect"
 
 	"github.com/apache/iceberg-go"
 )
@@ -274,7 +275,10 @@ func (r *RewriteFiles) AddFile(df iceberg.DataFile) *RewriteFiles {
 
 // ApplyResult queues a worker's [CompactionGroupResult] onto this builder,
 // routing OldDataFiles (DeleteFile), NewDataFiles (AddFile), SafePosDeletes
-// and SafeDeletionVectors as automatic delete-file removals.
+// and SafeDeletionVectors as automatic delete-file removal candidates.
+// Commit checks position deletes against all surviving data files and only
+// removes deletion vectors whose referenced data files are being rewritten.
+// Duplicate candidates from separate worker groups are removed just once.
 //
 // Typical distributed-coordinator pattern:
 //
@@ -299,6 +303,98 @@ func (r *RewriteFiles) ApplyResult(gr CompactionGroupResult) *RewriteFiles {
 	}
 
 	return r
+}
+
+// safeAutomaticDeleteRemovals rechecks the delete candidates reported by
+// compaction workers against the entire set of data files being rewritten.
+// A position-delete file may apply to data files in multiple worker groups.
+// Removing it after rewriting only one group would resurrect rows in the
+// surviving files. A deletion vector is safe only when its referenced data
+// file is also removed. Repeated worker reports are deduplicated here.
+func (r *RewriteFiles) safeAutomaticDeleteRemovals(ctx context.Context) ([]iceberg.DataFile, error) {
+	if len(r.autoDeleteFilesToRemove) == 0 {
+		return nil, nil
+	}
+
+	rewritten := make(map[string]struct{}, len(r.dataFilesToDelete))
+	for _, df := range r.dataFilesToDelete {
+		// replaceFiles validates nil entries and duplicate data paths.
+		if df != nil {
+			rewritten[df.FilePath()] = struct{}{}
+		}
+	}
+
+	var hasPositionDeletes bool
+	for _, df := range r.autoDeleteFilesToRemove {
+		if df != nil && !IsDeletionVector(df) {
+			hasPositionDeletes = true
+
+			break
+		}
+	}
+
+	deadPositionPaths := make(map[string]struct{})
+	if hasPositionDeletes && len(rewritten) > 0 {
+		meta, err := r.txn.txnMeta()
+		if err != nil {
+			return nil, err
+		}
+		if snap := r.txn.planningSnapshot(meta); snap != nil {
+			fs, err := r.txn.tbl.fsF(ctx)
+			if err != nil {
+				return nil, err
+			}
+			dead, err := CollectDeadPositionDeletes(ctx, fs, snap, rewritten)
+			if err != nil {
+				return nil, fmt.Errorf("validate automatic position delete removals: %w", err)
+			}
+			for _, df := range dead {
+				deadPositionPaths[df.FilePath()] = struct{}{}
+			}
+		}
+	}
+
+	safe := make([]iceberg.DataFile, 0, len(r.autoDeleteFilesToRemove))
+	seenPositions := make(map[string]struct{})
+	seenVectors := make(map[string]iceberg.DataFile)
+	for _, df := range r.autoDeleteFilesToRemove {
+		if df == nil {
+			return nil, fmt.Errorf("%w: automatic delete removal contains a nil file", ErrInvalidOperation)
+		}
+		if IsDeletionVector(df) {
+			ref := df.ReferencedDataFile()
+			if ref == nil {
+				return nil, fmt.Errorf("%w: automatic deletion vector %s has no referenced data file",
+					ErrInvalidOperation, df.FilePath())
+			}
+			if _, ok := rewritten[*ref]; !ok {
+				// The data file is still live; its DV must stay live too.
+				continue
+			}
+			if previous, ok := seenVectors[*ref]; ok {
+				if previous.FilePath() != df.FilePath() ||
+					!reflect.DeepEqual(previous.ContentOffset(), df.ContentOffset()) ||
+					!reflect.DeepEqual(previous.ContentSizeInBytes(), df.ContentSizeInBytes()) {
+					return nil, fmt.Errorf("%w: conflicting deletion vectors for data file %s",
+						ErrInvalidOperation, *ref)
+				}
+				continue
+			}
+			seenVectors[*ref] = df
+		} else {
+			if _, ok := deadPositionPaths[df.FilePath()]; !ok {
+				// Another live data file can still need this position delete.
+				continue
+			}
+			if _, ok := seenPositions[df.FilePath()]; ok {
+				continue
+			}
+			seenPositions[df.FilePath()] = struct{}{}
+		}
+		safe = append(safe, df)
+	}
+
+	return safe, nil
 }
 
 // Commit stages the rewrite snapshot on the underlying transaction.
@@ -339,8 +435,17 @@ func (r *RewriteFiles) Commit(ctx context.Context) error {
 	if r.dataSequenceNumber != nil {
 		opts = append(opts, withDataSequenceNumber(*r.dataSequenceNumber))
 	}
+	safeAutomaticRemovals, err := r.safeAutomaticDeleteRemovals(ctx)
+	if err != nil {
+		return err
+	}
+	if len(r.dataFilesToDelete) == 0 && len(r.dataFilesToAdd) == 0 &&
+		len(r.deleteFilesToAdd) == 0 && len(r.deleteFilesToRemove) == 0 &&
+		len(safeAutomaticRemovals) == 0 {
+		return fmt.Errorf("%w: rewrite has no safe file changes", ErrInvalidOperation)
+	}
 	if err := r.txn.replaceFiles(ctx, r.dataFilesToDelete, r.dataFilesToAdd,
-		r.deleteFilesToRemove, r.autoDeleteFilesToRemove, r.deleteFilesToAdd,
+		r.deleteFilesToRemove, safeAutomaticRemovals, r.deleteFilesToAdd,
 		r.snapshotProps, opts...); err != nil {
 		return err
 	}
