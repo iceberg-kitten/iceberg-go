@@ -297,6 +297,30 @@ func (u *UpdateSchema) findParentID(fieldID int) int {
 	return parentID
 }
 
+// stageAddedField keeps the name and parent indexes in sync with pending
+// additions. Nested moves and updates need the parent before Apply visits
+// the original schema.
+func (u *UpdateSchema) stageAddedField(parentID int, fullName string, field iceberg.NestedField) {
+	u.adds[parentID] = append(u.adds[parentID], field)
+	u.addedNameToID[fullName] = field.ID
+	u.parentID[field.ID] = parentID
+}
+
+func (u *UpdateSchema) findAddedFieldID(name string) (int, bool) {
+	if id, ok := u.addedNameToID[name]; ok {
+		return id, true
+	}
+	if !u.caseSensitive {
+		for addedName, id := range u.addedNameToID {
+			if strings.EqualFold(addedName, name) {
+				return id, true
+			}
+		}
+	}
+
+	return 0, false
+}
+
 // checkNameAvailable returns an error if the struct with the given parent ID
 // already has a column called name, or will have one after this update. A
 // column that is deleted, or renamed to another name, in this update gives up
@@ -410,8 +434,7 @@ func (u *UpdateSchema) addColumn(path []string, fieldType iceberg.Type, doc stri
 	if err != nil {
 		return fmt.Errorf("failed to assign field id: %w", err)
 	}
-	u.adds[parentID] = append(u.adds[parentID], sch.Field(0))
-	u.addedNameToID[fullName] = sch.Field(0).ID
+	u.stageAddedField(parentID, fullName, sch.Field(0))
 
 	return nil
 }
@@ -484,15 +507,37 @@ func (u *UpdateSchema) updateColumn(path []string, update ColumnUpdate) error {
 	fullName := strings.Join(path, ".")
 
 	field, ok := u.findField(fullName)
+	addedIndex := -1
+	parentID := TableRootID
+	if !ok {
+		// The original schema does not contain fields staged by AddColumn
+		// or UnionByNameWith. Update their pending definitions directly:
+		// the apply visitor only walks fields in the original schema.
+		if id, found := u.findAddedFieldID(fullName); found {
+			parentID = u.findParentID(id)
+			for i, added := range u.adds[parentID] {
+				if added.ID == id {
+					field, ok = added, true
+					addedIndex = i
+
+					break
+				}
+			}
+		}
+	}
 	if !ok {
 		return fmt.Errorf("field not found: %s", fullName)
 	}
-
+	if addedIndex >= 0 && update.Name.Valid {
+		// Keep RenameColumn's restriction on fields created by this update.
+		return fmt.Errorf("cannot rename field added in the same update: %s", fullName)
+	}
 	if u.isDeleted(field.ID) {
 		return fmt.Errorf("field that has been deleted cannot be updated: %s", fullName)
 	}
-
-	parentID := u.findParentID(field.ID)
+	if addedIndex < 0 {
+		parentID = u.findParentID(field.ID)
+	}
 
 	if update.Name.Valid {
 		if update.Name.Val == "" {
@@ -570,13 +615,14 @@ func (u *UpdateSchema) updateColumn(path []string, update ColumnUpdate) error {
 		}
 	}
 
-	if _, ok := u.updates[parentID]; !ok {
-		u.updates[parentID] = make(map[int]iceberg.NestedField)
-	}
-
-	updatedField, ok := u.updates[parentID][field.ID]
-	if !ok {
-		updatedField = field
+	updatedField := field
+	if addedIndex < 0 {
+		if u.updates[parentID] == nil {
+			u.updates[parentID] = make(map[int]iceberg.NestedField)
+		}
+		if pending, ok := u.updates[parentID][field.ID]; ok {
+			updatedField = pending
+		}
 	}
 	if update.Name.Valid {
 		updatedField.Name = update.Name.Val
@@ -599,7 +645,13 @@ func (u *UpdateSchema) updateColumn(path []string, update ColumnUpdate) error {
 	if update.Doc.Valid {
 		updatedField.Doc = update.Doc.Val
 	}
-	u.updates[parentID][field.ID] = updatedField
+	if addedIndex >= 0 {
+		// Newly added fields are appended after the visitor runs, so they
+		// cannot be updated through u.updates.
+		u.adds[parentID][addedIndex] = updatedField
+	} else {
+		u.updates[parentID][field.ID] = updatedField
+	}
 
 	return nil
 }
@@ -654,9 +706,7 @@ func (u *UpdateSchema) findFieldForMove(name string) (int, bool) {
 	if ok {
 		return field.ID, true
 	}
-	id, ok := u.addedNameToID[name]
-
-	return id, ok
+	return u.findAddedFieldID(name)
 }
 
 func (u *UpdateSchema) moveColumn(op MoveOp, path []string, relativeTo []string) error {
@@ -863,8 +913,7 @@ func (u *UpdateSchema) unionAddColumn(path []string, newField iceberg.NestedFiel
 	if err != nil {
 		return fmt.Errorf("failed to assign field id: %w", err)
 	}
-	u.adds[parentID] = append(u.adds[parentID], sch.Field(0))
-	u.addedNameToID[fullName] = sch.Field(0).ID
+	u.stageAddedField(parentID, fullName, sch.Field(0))
 
 	return nil
 }
