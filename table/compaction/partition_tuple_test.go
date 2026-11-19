@@ -19,6 +19,7 @@ package compaction
 
 import (
 	"bytes"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"slices"
@@ -33,7 +34,7 @@ type partitionTupleStringer string
 
 func (s partitionTupleStringer) String() string { return "custom:" + string(s) }
 
-func TestAppendPartitionTupleMatchesFmt(t *testing.T) {
+func TestAppendPartitionTupleUsesLengthDelimitedValues(t *testing.T) {
 	values := []any{
 		nil,
 		"",
@@ -73,7 +74,18 @@ func TestAppendPartitionTupleMatchesFmt(t *testing.T) {
 			for _, prefix := range []string{"", "42:"} {
 				want := []byte(prefix)
 				for _, id := range ids {
-					want = fmt.Appendf(want, "%d=%v;", id, partition[id])
+					want = fmt.Appendf(want, "%d=", id)
+					switch value := partition[id].(type) {
+					case nil:
+						want = append(want, "n;"...)
+					case string:
+						want = fmt.Appendf(want, "s%d:%s;", len(value), value)
+					case []byte:
+						want = fmt.Appendf(want, "b%d:%s;", len(value), hex.EncodeToString(value))
+					default:
+						rendered := fmt.Sprint(value)
+						want = fmt.Appendf(want, "v%d:%s;", len(rendered), rendered)
+					}
 				}
 				got := appendPartitionTuple([]byte(prefix), partition)
 				if !bytes.Equal(got, want) {
