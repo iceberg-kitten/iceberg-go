@@ -60,9 +60,9 @@ type item = map[string]types.AttributeValue
 // emptiness checks use consistent reads; concurrent namespace deletion is
 // coordinated with Go writers, while Java writers retain Java's weaker behavior.
 type Catalog struct {
-	name      string
-	tableName string
-	props     iceberg.Properties
+	name       string
+	tableName  string
+	props      iceberg.Properties
 	awsConfig  aws.Config
 	client     *dynamodb.Client
 	ioRegistry *icebergio.Registry

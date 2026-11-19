@@ -41,10 +41,10 @@ func TestCatalogLoadUsesSQLScopedFileIORegistry(t *testing.T) {
 		}))
 
 	props := iceberg.Properties{
-		"type": "sql",
-		"uri": "sql://" + filepath.ToSlash(filepath.Join(t.TempDir(), "catalog.db")),
-		"warehouse": scheme + "://bucket/warehouse",
-		sqlcat.DriverKey: sqliteshim.ShimName,
+		"type":           "sql",
+		"uri":            "sql://" + filepath.ToSlash(filepath.Join(t.TempDir(), "catalog.db")),
+		"warehouse":      scheme + "://bucket/warehouse",
+		sqlcat.DriverKey:  sqliteshim.ShimName,
 		sqlcat.DialectKey: string(sqlcat.SQLite),
 	}
 	loaded, err := catalog.Load(t.Context(), "isolated", props, catalog.WithIORegistry(registry))

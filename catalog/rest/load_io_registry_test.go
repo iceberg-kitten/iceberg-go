@@ -40,14 +40,14 @@ func TestCatalogLoadPassesScopedFileIORegistryToREST(t *testing.T) {
 	require.NoError(t, err)
 	cat, ok := loaded.(*Catalog)
 	require.True(t, ok)
-	t.Cleanup(func() { require.NoError(t, cat.Close()) })
+	defer func() { require.NoError(t, cat.Close()) }()
 	require.Same(t, registry, cat.ioRegistry)
 
 	defaultLoaded, err := catalog.Load(t.Context(), "default", props)
 	require.NoError(t, err)
 	defaultCat, ok := defaultLoaded.(*Catalog)
 	require.True(t, ok)
-	t.Cleanup(func() { require.NoError(t, defaultCat.Close()) })
+	defer func() { require.NoError(t, defaultCat.Close()) }()
 	require.Nil(t, defaultCat.ioRegistry)
 
 	tbl, err := cat.tableFromResponse(t.Context(), []string{"db", "tbl"},
