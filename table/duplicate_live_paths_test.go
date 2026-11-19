@@ -71,6 +71,28 @@ func TestRowDeltaRejectsAlreadyLiveDataPaths(t *testing.T) {
 	})
 }
 
+func TestAddDataFilesRejectsAlreadyLivePaths(t *testing.T) {
+	t.Run("existing snapshot", func(t *testing.T) {
+		_, _, tbl := newExpireReplayTable(t, nil)
+		tbl, _ = appendOnBranch(t, tbl, MainBranch, "duplicate")
+
+		tx := tbl.NewTransaction()
+		err := tx.AddDataFiles(t.Context(), []iceberg.DataFile{retryCleanupFile(t, "duplicate")}, nil)
+		require.ErrorIs(t, err, ErrDuplicateDataFiles)
+		require.ErrorContains(t, err, "already referenced by table")
+	})
+
+	t.Run("repeated in one call", func(t *testing.T) {
+		_, _, tbl := newExpireReplayTable(t, nil)
+		file := retryCleanupFile(t, "duplicate")
+		tx := tbl.NewTransaction()
+
+		err := tx.AddDataFiles(t.Context(), []iceberg.DataFile{file, file}, nil)
+		require.ErrorIs(t, err, ErrDuplicateDataFiles)
+		require.ErrorContains(t, err, "paths must be unique")
+	})
+}
+
 func TestAddDataFilesChecksDuplicatePathsOnRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name               string

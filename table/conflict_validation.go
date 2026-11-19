@@ -147,10 +147,10 @@ var ErrCommitDiverged = errors.New("commit diverged: base snapshot is no longer 
 // a new transaction built from a reloaded table may succeed.
 var ErrConflictingDataFiles = fmt.Errorf("%w: concurrent data files added", ErrCommitFailed)
 
-// ErrDuplicateDataFiles is returned when a RowDelta adds the same data file
-// path twice or when a retry finds a concurrent addition of that path still
-// live. It does not wrap ErrCommitFailed: refreshing the table alone cannot
-// resolve a collision. The caller must use a different data file path.
+// ErrDuplicateDataFiles indicates a repeated data file path in one addition,
+// a path already live in the staged snapshot, or a collision with a concurrent
+// addition found on retry. It does not wrap ErrCommitFailed: refreshing the
+// table alone cannot resolve a still-live collision.
 var ErrDuplicateDataFiles = errors.New("duplicate data file path")
 
 // ErrConflictingDeleteFiles is returned when a concurrent commit added

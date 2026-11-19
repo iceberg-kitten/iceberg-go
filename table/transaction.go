@@ -1293,7 +1293,7 @@ func (t *Transaction) validateDataFilesToAdd(dataFiles []iceberg.DataFile, opera
 		}
 
 		if _, ok := setToAdd[path]; ok {
-			return nil, fmt.Errorf("add data file paths must be unique for %s", operation)
+			return nil, fmt.Errorf("%w: add data file paths must be unique for %s", ErrDuplicateDataFiles, operation)
 		}
 		setToAdd[path] = struct{}{}
 
@@ -1774,7 +1774,7 @@ func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.Data
 			}
 
 			if len(referenced) > 0 {
-				return fmt.Errorf("cannot add files that are already referenced by table, files: %v", referenced)
+				return fmt.Errorf("%w: cannot add files that are already referenced by table, files: %v", ErrDuplicateDataFiles, referenced)
 			}
 		}
 	}
