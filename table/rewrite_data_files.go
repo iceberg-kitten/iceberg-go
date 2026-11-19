@@ -157,11 +157,11 @@ type CompactionGroupResult struct {
 	// NewDataFiles are the consolidated outputs the worker wrote.
 	NewDataFiles []iceberg.DataFile
 
-	// SafePosDeletes are position-delete files referenced by tasks in
-	// this group whose target data file is being rewritten, computed
-	// via [CollectSafePositionDeletes]. Partial-progress callers must
-	// re-check them against the complete commit batch before expunging
-	// them because one file can reference data files in multiple groups.
+	// SafePosDeletes are candidate position-delete files referenced by tasks
+	// in this group, computed via [CollectSafePositionDeletes]. They may also
+	// apply to data files in other groups or outside the rewrite. The
+	// coordinator's [RewriteFiles.Commit] checks the full rewrite set before
+	// removing any of them.
 	SafePosDeletes []iceberg.DataFile
 
 	// SafeDeletionVectors are deletion vectors attached to tasks in this
@@ -508,7 +508,7 @@ func (t *Transaction) RewriteDataFiles(ctx context.Context, groups []CompactionT
 		}
 
 		rewrite.ApplyResult(gr)
-		accumulateGroupMetrics(result, gr)
+		accumulateGroupMetricsWithDeletes(result, gr, 0, len(gr.SafeDeletionVectors))
 		for _, df := range gr.SafePosDeletes {
 			stagedDeleteFiles[df.FilePath()] = struct{}{}
 		}
@@ -543,6 +543,13 @@ func (t *Transaction) RewriteDataFiles(ctx context.Context, groups []CompactionT
 
 	if err := rewrite.Commit(ctx); err != nil {
 		return result, fmt.Errorf("commit compaction: %w", err)
+	}
+	// The builder pruned position deletes that are still needed by surviving
+	// data files, so report actual staged removals rather than task candidates.
+	for _, df := range rewrite.autoDeleteFilesToRemove {
+		if df.ContentType() == iceberg.EntryContentPosDeletes && !IsDeletionVector(df) {
+			result.RemovedPositionDeleteFiles++
+		}
 	}
 
 	return result, nil
@@ -994,10 +1001,6 @@ func cleanupCompactionOutputs(fs iceio.IO, batchResults []CompactionGroupResult)
 	return cleanupErr
 }
 
-func accumulateGroupMetrics(r *RewriteResult, gr CompactionGroupResult) {
-	accumulateGroupMetricsWithDeletes(r, gr, len(gr.SafePosDeletes), len(gr.SafeDeletionVectors))
-}
-
 func accumulateGroupMetricsWithDeletes(r *RewriteResult, gr CompactionGroupResult, positionDeletes, deletionVectors int) {
 	r.RewrittenGroups++
 	r.AddedDataFiles += len(gr.NewDataFiles)
@@ -1099,37 +1102,17 @@ func (d *deletesSincePlanning) validate(ctx context.Context, current Metadata, f
 	return nil
 }
 
-// CollectSafePositionDeletes returns position delete files from the
-// given tasks that are safe to remove during compaction.
+// CollectSafePositionDeletes reports the distinct classic position-delete files
+// attached to the tasks. These are candidates for removal, not necessarily
+// safe removals: one file can delete rows from multiple data files, including
+// data files outside these tasks. [RewriteFiles.Commit] re-checks each candidate
+// against all surviving data files and the entire rewrite set before removing
+// it. The same check covers both distributed coordinators and atomic in-process
+// rewrites. It is conservative when a position delete has no single-file scope
+// in its manifest metadata.
 //
-// A position delete file is safe to remove when it was matched to a
-// data file (via scan planning) and that data file is being rewritten
-// in this compaction group. Since ReadTasks applies the deletes during
-// reading, the new output files will not contain the deleted rows.
-//
-// Only position deletes (EntryContentPosDeletes) are considered.
-// Equality deletes are decided by [compaction.DecideDeadEqualityDeletesWithSpecs]
-// (which needs partition-wide visibility, not just the task scope).
-// Deletion vectors will be handled when DV read support lands.
-//
-// Caller contract: every data file referenced by a returned pos-delete
-// must be in the caller's rewrite set across the entire commit.
-// This function only sees one group's tasks, but a pos-delete file
-// can reference data files across multiple groups (the planner
-// bin-packs within a partition via [compaction.Config.PlanCompaction]
-// and skips files via MinInputFiles). If a pos-delete is reported safe
-// by one group but references a still-live data file in another group
-// — or a file the planner skipped — committing only this group's
-// rewrite would orphan the still-live data file's deletes. Coordinators
-// that aggregate multiple groups into one rewrite snapshot are
-// responsible for re-checking against the full set of rewritten paths,
-// or for moving this computation leader-side once worker outputs have
-// aggregated.
-//
-// [ExecuteCompactionGroup] calls this internally to populate
-// [CompactionGroupResult.SafePosDeletes]. It is kept exported for
-// custom workers that want the spec-shaped predicate without taking
-// the rest of [ExecuteCompactionGroup]'s read+write pipeline.
+// Equality deletes require a separate partition-wide cleanup decision.
+// Deletion vectors are handled by [CollectSafeDeletionVectors].
 func CollectSafePositionDeletes(tasks []FileScanTask) []iceberg.DataFile {
 	seen := make(map[string]bool)
 	var safe []iceberg.DataFile

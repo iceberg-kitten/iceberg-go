@@ -275,6 +275,8 @@ func (r *RewriteFiles) AddFile(df iceberg.DataFile) *RewriteFiles {
 // ApplyResult queues a worker's [CompactionGroupResult] onto this builder,
 // routing OldDataFiles (DeleteFile), NewDataFiles (AddFile), SafePosDeletes
 // and SafeDeletionVectors as automatic delete-file removals.
+// Position-delete removals are candidates, not guarantees: Commit rechecks
+// them against the full rewrite set and retains any still needed by live data.
 //
 // Typical distributed-coordinator pattern:
 //
@@ -320,6 +322,9 @@ func (r *RewriteFiles) Commit(ctx context.Context) error {
 	if r.err != nil {
 		return r.err
 	}
+	if err := r.pruneUnsafeAutomaticPositionDeletes(ctx); err != nil {
+		return err
+	}
 	if len(r.dataFilesToDelete) == 0 && len(r.dataFilesToAdd) == 0 &&
 		len(r.deleteFilesToAdd) == 0 && len(r.deleteFilesToRemove) == 0 &&
 		len(r.autoDeleteFilesToRemove) == 0 {
@@ -344,6 +349,70 @@ func (r *RewriteFiles) Commit(ctx context.Context) error {
 		r.snapshotProps, opts...); err != nil {
 		return err
 	}
+
+	return nil
+}
+
+// pruneUnsafeAutomaticPositionDeletes validates worker-reported position
+// delete removals against the whole snapshot and the union of rewritten data
+// files. A position delete can cover several data files in one partition, even
+// if only one of those files was assigned to the worker that reported it.
+// Removing it while another applicable data file survives resurrects rows.
+//
+// The shared collector uses the manifest's referenced_data_file or file_path
+// bounds when possible, and conservatively retains partition-scoped deletes
+// while a same-partition, older-or-equal-sequence data file survives. DVs are
+// one-to-one with their target and remain handled by ReplaceFiles.
+func (r *RewriteFiles) pruneUnsafeAutomaticPositionDeletes(ctx context.Context) error {
+	hasClassicPositionDelete := false
+	for _, df := range r.autoDeleteFilesToRemove {
+		if df.ContentType() == iceberg.EntryContentPosDeletes && !IsDeletionVector(df) {
+			hasClassicPositionDelete = true
+			break
+		}
+	}
+	if !hasClassicPositionDelete {
+		return nil
+	}
+
+	rewritten := make(map[string]struct{}, len(r.dataFilesToDelete))
+	for _, df := range r.dataFilesToDelete {
+		rewritten[df.FilePath()] = struct{}{}
+	}
+
+	meta, err := r.txn.txnMeta()
+	if err != nil {
+		return err
+	}
+	fs, err := r.txn.tbl.fsF(ctx)
+	if err != nil {
+		return err
+	}
+	dead, err := CollectDeadPositionDeletes(ctx, fs, r.txn.planningSnapshot(meta), rewritten)
+	if err != nil {
+		return fmt.Errorf("validate automatic position delete removals: %w", err)
+	}
+	deadPaths := make(map[string]struct{}, len(dead))
+	for _, df := range dead {
+		deadPaths[df.FilePath()] = struct{}{}
+	}
+
+	retained := make([]iceberg.DataFile, 0, len(r.autoDeleteFilesToRemove))
+	seen := make(map[string]struct{}, len(deadPaths))
+	for _, df := range r.autoDeleteFilesToRemove {
+		if df.ContentType() == iceberg.EntryContentPosDeletes && !IsDeletionVector(df) {
+			path := df.FilePath()
+			if _, safe := deadPaths[path]; !safe {
+				continue
+			}
+			if _, duplicate := seen[path]; duplicate {
+				continue
+			}
+			seen[path] = struct{}{}
+		}
+		retained = append(retained, df)
+	}
+	r.autoDeleteFilesToRemove = retained
 
 	return nil
 }

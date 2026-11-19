@@ -653,6 +653,7 @@ func TestRewriteFiles_DropsSafePositionDeletes(t *testing.T) {
 		*iceberg.UnpartitionedSpec, iceberg.EntryContentPosDeletes,
 		posDelPath, iceberg.ParquetFile, nil, nil, nil, 1, 128)
 	require.NoError(t, err)
+	posDelBuilder.ReferencedDataFile(firstDataPath)
 
 	tx := tbl.NewTransaction()
 	rd := tx.NewRowDelta(nil)
