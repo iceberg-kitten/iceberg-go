@@ -224,6 +224,31 @@ client-supplied catalog properties.
 > Go-specific extension with no Java, PyIceberg, or Rust equivalent; do not
 > assume parity on it in multi-client deployments.
 
+### Catalog loading with a scoped FileIO registry
+
+The built-in catalog loaders accept an optional FileIO registry without registering
+any FileIO factories globally. This works with REST, Glue, Hadoop, Hive, SQL and
+DynamoDB, including the URI-based REST loader:
+
+```go
+registry := io.NewRegistry() // Snapshot the currently registered FileIO schemes.
+cat, err := catalog.Load(ctx, "analytics", iceberg.Properties{
+    "type": "rest",
+    "uri":  "https://catalog.example.com",
+}, catalog.WithIORegistry(registry))
+if err != nil {
+    return err
+}
+defer cat.Close()
+```
+
+Use `io.Registry.Register` or `Unregister` to change schemes for this catalog.
+Pass an explicit empty `&io.Registry{}` for no fallback to global schemes,
+or omit `WithIORegistry` to preserve the process-wide default. The same
+option works with `(*catalog.Registry).Load`. Custom catalog registrars may
+read the selected registry from `catalog.IORegistryFromLoadContext(ctx)`.
+The registry is shared rather than copied and is not stored in catalog properties.
+
 ### Hive (`catalog/hive`)
 
 Source: [`catalog/hive/options.go`](https://github.com/apache/iceberg-go/blob/main/catalog/hive/options.go).

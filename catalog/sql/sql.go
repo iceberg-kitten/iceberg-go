@@ -202,7 +202,7 @@ func init() {
 
 		// Here, name is the loader-supplied catalog name and is persisted as the
 		// catalog_name partition key on every row in the iceberg_tables and iceberg_namespace_properties.
-		cat, err := NewCatalog(ctx, name, sqldb, SupportedDialect(dialect), p)
+		cat, err := NewCatalog(ctx, name, sqldb, SupportedDialect(dialect), p, WithIORegistry(catalog.IORegistryFromLoadContext(ctx)))
 		if err != nil {
 			_ = sqldb.Close()
 
