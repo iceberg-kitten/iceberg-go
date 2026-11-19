@@ -50,7 +50,7 @@ var (
 
 func init() {
 	catalog.MustRegister("hive", catalog.RegistrarFunc(func(ctx context.Context, name string, props iceberg.Properties) (catalog.Catalog, error) {
-		return NewCatalog(ctx, props, WithName(name))
+		return NewCatalog(ctx, props, WithName(name), WithIORegistry(catalog.IORegistryFromLoadContext(ctx)))
 	}))
 }
 

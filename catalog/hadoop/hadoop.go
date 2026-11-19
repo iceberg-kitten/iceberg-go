@@ -51,7 +51,7 @@ func init() {
 		func(ctx context.Context, name string, props iceberg.Properties) (catalog.Catalog, error) {
 			warehouse := props.Get("warehouse", "")
 
-			return NewCatalog(ctx, name, warehouse, props)
+			return NewCatalog(ctx, name, warehouse, props, WithIORegistry(catalog.IORegistryFromLoadContext(ctx)))
 		},
 	))
 }

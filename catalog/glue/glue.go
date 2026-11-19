@@ -104,7 +104,7 @@ func init() {
 			return nil, err
 		}
 
-		return NewCatalog(WithName(name), WithAWSConfig(awsConfig), WithAWSProperties(AWSProperties(props)))
+		return NewCatalog(WithName(name), WithAWSConfig(awsConfig), WithAWSProperties(AWSProperties(props)), WithIORegistry(catalog.IORegistryFromLoadContext(ctx)))
 	}))
 }
 

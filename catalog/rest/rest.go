@@ -985,6 +985,7 @@ func newCatalogFromProps(ctx context.Context, name string, uri string, p iceberg
 	if err := fromProps(p, &ops); err != nil {
 		return nil, err
 	}
+	ops.ioRegistry = catalog.IORegistryFromLoadContext(ctx)
 
 	r := &Catalog{name: name}
 	if err := r.init(ctx, &ops, uri); err != nil {

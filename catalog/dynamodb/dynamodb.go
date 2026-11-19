@@ -60,12 +60,13 @@ type item = map[string]types.AttributeValue
 // emptiness checks use consistent reads; concurrent namespace deletion is
 // coordinated with Go writers, while Java writers retain Java's weaker behavior.
 type Catalog struct {
-	name      string
-	tableName string
-	props     iceberg.Properties
-	awsConfig aws.Config
-	client    *dynamodb.Client
-	reporter  metrics.CachedReporter
+	name       string
+	tableName  string
+	props      iceberg.Properties
+	awsConfig  aws.Config
+	client     *dynamodb.Client
+	ioRegistry *icebergio.Registry
+	reporter   metrics.CachedReporter
 }
 
 var (
@@ -89,7 +90,13 @@ func init() {
 			cfg.Region = region
 		}
 
-		return NewCatalog(ctx, name, cfg, props)
+		loaded, err := NewCatalog(ctx, name, cfg, props)
+		if err != nil {
+			return nil, err
+		}
+		loaded.ioRegistry = catalog.IORegistryFromLoadContext(ctx)
+
+		return loaded, nil
 	}))
 }
 
@@ -263,7 +270,12 @@ func properties(entry item) iceberg.Properties {
 
 func (c *Catalog) fileSystem(props iceberg.Properties, location string) table.FSysF {
 	return func(ctx context.Context) (icebergio.IO, error) {
-		return icebergio.LoadFS(utils.WithAWSConfig(ctx, &c.awsConfig), props, location)
+		ctx = utils.WithAWSConfig(ctx, &c.awsConfig)
+		if c.ioRegistry != nil {
+			return c.ioRegistry.LoadFS(ctx, props, location)
+		}
+
+		return icebergio.LoadFS(ctx, props, location)
 	}
 }
 

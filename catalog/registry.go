@@ -28,6 +28,7 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/config"
+	icebergio "github.com/apache/iceberg-go/io"
 )
 
 // Registry holds catalog factories independently of the package-level default.
@@ -152,6 +153,33 @@ func GetRegisteredCatalogs() []string {
 	return defaultRegistry.Names()
 }
 
+// LoadOption configures a catalog load without changing catalog properties or
+// process-wide registrations.
+type LoadOption func(*loadOptions)
+
+type loadOptions struct {
+	ioRegistry *icebergio.Registry
+}
+
+// WithIORegistry selects the FileIO factories used by catalogs loaded through
+// Load or Registry.Load. Nil uses the process-wide default. The registry is
+// shared, not cloned, so later registration changes affect FileIO resolutions.
+// Custom registrars can use IORegistryFromLoadContext to retrieve it.
+func WithIORegistry(registry *icebergio.Registry) LoadOption {
+	return func(o *loadOptions) { o.ioRegistry = registry }
+}
+
+type loadIORegistryContextKey struct{}
+
+// IORegistryFromLoadContext returns the optional FileIO registry for a catalog
+// being constructed by Load or Registry.Load. Registrars can pass it to their
+// own constructors without changing the existing Registrar interface.
+func IORegistryFromLoadContext(ctx context.Context) *icebergio.Registry {
+	registry, _ := ctx.Value(loadIORegistryContextKey{}).(*icebergio.Registry)
+
+	return registry
+}
+
 // Load returns a catalog that must be closed by the caller to release its
 // reporter, transports, and other catalog-owned resources.
 //
@@ -188,14 +216,24 @@ func GetRegisteredCatalogs() []string {
 //     as the REST endpoint, otherwise the URI is used as the endpoint. The REST catalog also
 //     registers "http" and "https" so that Load with a http/s URI will automatically
 //     load the REST Catalog.
-func Load(ctx context.Context, name string, props iceberg.Properties) (Catalog, error) {
-	return defaultRegistry.Load(ctx, name, props)
+func Load(ctx context.Context, name string, props iceberg.Properties, opts ...LoadOption) (Catalog, error) {
+	return defaultRegistry.Load(ctx, name, props, opts...)
 }
 
 // Load resolves a catalog using only the factories registered in this registry.
 // Configuration resolution matches the package-level Load function and uses
 // the shared config.EnvConfig for named catalog settings.
-func (r *Registry) Load(ctx context.Context, name string, props iceberg.Properties) (Catalog, error) {
+func (r *Registry) Load(ctx context.Context, name string, props iceberg.Properties, opts ...LoadOption) (Catalog, error) {
+	if len(opts) > 0 {
+		var config loadOptions
+		for _, option := range opts {
+			if option != nil {
+				option(&config)
+			}
+		}
+		ctx = context.WithValue(ctx, loadIORegistryContextKey{}, config.ioRegistry)
+	}
+
 	if name == "" {
 		name = config.EnvConfig.DefaultCatalog
 	}
