@@ -563,6 +563,10 @@ func (t *Transaction) RewriteDataFiles(ctx context.Context, groups []CompactionT
 // source file in full; partial ranges or residual filters would otherwise
 // silently discard rows when the original task is replaced.
 //
+// On v3 tables, a group may contain files all with row lineage or all without,
+// but must not mix them. Mixed groups fail before I/O so existing row IDs are
+// not silently reassigned during compaction.
+//
 // In-process callers should prefer [Transaction.RewriteDataFiles],
 // which drives this and the commit step in one call.
 //
