@@ -4575,13 +4575,20 @@ func (m *ManifestTestSuite) TestReadManifestLegacyDistinctCounts() {
 		Data:        df,
 	}
 
+	schemaJSON, err := json.Marshal(tableSchema)
+	m.Require().NoError(err)
+
 	var buf bytes.Buffer
 	wr, err := ocf.NewWriter(
 		&buf, legacySchema,
 		ocf.WithSchema(legacySchema.String()),
 		ocf.WithMetadata(map[string][]byte{
-			"format-version": []byte("2"),
-			"content":        []byte("data"),
+			"format-version":    []byte("2"),
+			"content":           []byte("data"),
+			"schema":            schemaJSON,
+			"schema-id":         []byte("0"),
+			"partition-spec":    []byte("[]"),
+			"partition-spec-id": []byte("0"),
 		}),
 	)
 	m.Require().NoError(err)
