@@ -89,6 +89,8 @@ func writeTimePartitionManifest(t *testing.T, partFieldNode avro.SchemaNode, val
 		ocf.WithMetadata(map[string][]byte{
 			"format-version":    []byte("2"),
 			"content":           []byte("data"),
+			"schema":            []byte(`{"type":"struct","fields":[{"id":1,"name":"ts","required":false,"type":"timestamp"}]}`),
+			"schema-id":         []byte("0"),
 			"partition-spec":    specFieldsJSON,
 			"partition-spec-id": []byte("0"),
 		}))
