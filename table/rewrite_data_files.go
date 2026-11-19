@@ -23,7 +23,6 @@ import (
 	"fmt"
 	iofs "io/fs"
 	"iter"
-	"log/slog"
 	"maps"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -613,36 +612,15 @@ func ExecuteCompactionGroup(ctx context.Context, tbl *Table, group CompactionTas
 		scanOpts = append(scanOpts, WithArrowBatchSize(cfg.arrowBatchSize))
 	}
 
-	// Preserve row lineage only when every source file in the group carries
-	// it. A mixed group (some files with FirstRowID, some without — e.g.
-	// legacy files on a v3 table) would otherwise produce one output where
-	// post-lineage rows have explicit _row_id values and pre-lineage rows
-	// have nulls, which violates the per-file uniqueness/coverage
-	// invariant the v3 spec requires. Row IDs are assigned lazily during
-	// the first v3 manifest-list write after a v1/v2->v3 upgrade, so mixed
-	// groups are expected during migration; for now we degrade gracefully
-	// and do not preserve lineage for the surviving rows.
-	preserveLineage := tbl.metadata.FormatVersion() >= 3 && allTasksHaveRowLineage(group.Tasks)
+	// A v3 rewrite must retain lineage from every source that has it, even
+	// when another task has no first-row-id. The scan synthesizes inherited
+	// lineage for known rows and leaves unknown row IDs null. During the
+	// rewrite commit, null IDs inherit new values from the output manifest.
+	// Omitting lineage for the entire group would silently reassign IDs that
+	// were already established.
+	preserveLineage := tbl.metadata.FormatVersion() >= 3
 	if preserveLineage {
 		scanOpts = append(scanOpts, WithRowLineage())
-	} else if tbl.metadata.FormatVersion() >= 3 {
-		// Drop lineage for the whole mixed group. Warn only when at least one
-		// source file already carried lineage; all-legacy groups fall through
-		// silently because there is no lineage to lose.
-		var lineageFiles, legacyFiles int
-		for _, t := range group.Tasks {
-			if t.FirstRowID != nil {
-				lineageFiles++
-			} else {
-				legacyFiles++
-			}
-		}
-		if lineageFiles > 0 {
-			slog.Warn("compaction group has mixed row lineage; dropping _row_id on output",
-				"partition_key", group.PartitionKey,
-				"lineage_files", lineageFiles,
-				"legacy_files", legacyFiles)
-		}
 	}
 
 	arrowSchema, records, err := strategy.records(ctx, tbl.Scan(scanOpts...), group.Tasks)
@@ -711,22 +689,6 @@ func ExecuteCompactionGroup(ctx context.Context, tbl *Table, group CompactionTas
 		BytesBefore:         group.TotalSizeBytes,
 		BytesAfter:          bytesAfter,
 	}, nil
-}
-
-// allTasksHaveRowLineage returns true iff every task in the group has a
-// non-nil FirstRowID — i.e. every source file already carries v3 row lineage.
-// It returns false for an empty task slice.
-func allTasksHaveRowLineage(tasks []FileScanTask) bool {
-	if len(tasks) == 0 {
-		return false
-	}
-	for _, t := range tasks {
-		if t.FirstRowID == nil {
-			return false
-		}
-	}
-
-	return true
 }
 
 // rewriteDataFilesPartial executes groups and commits them in durable batches.
