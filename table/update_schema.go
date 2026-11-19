@@ -251,6 +251,36 @@ func (u *UpdateSchema) findField(name string) (iceberg.NestedField, bool) {
 	}
 }
 
+// findAddedField resolves an addition staged earlier in this update. It returns
+// its position in adds so later changes can update that field in place. Unlike
+// the base schema, these fields have not been visited by applyChanges yet.
+func (u *UpdateSchema) findAddedField(name string) (iceberg.NestedField, int, int, bool) {
+	var fieldID int
+	var found bool
+	if u.caseSensitive {
+		fieldID, found = u.addedNameToID[name]
+	} else {
+		for addedName, id := range u.addedNameToID {
+			if u.sameName(addedName, name) {
+				fieldID, found = id, true
+				break
+			}
+		}
+	}
+	if !found {
+		return iceberg.NestedField{}, 0, 0, false
+	}
+
+	parentID := u.findParentID(fieldID)
+	for index, field := range u.adds[parentID] {
+		if field.ID == fieldID {
+			return field, parentID, index, true
+		}
+	}
+
+	return iceberg.NestedField{}, 0, 0, false
+}
+
 func (u *UpdateSchema) isDeleted(fieldID int) bool {
 	_, ok := u.deletes[fieldID]
 
@@ -412,6 +442,9 @@ func (u *UpdateSchema) addColumn(path []string, fieldType iceberg.Type, doc stri
 	}
 	u.adds[parentID] = append(u.adds[parentID], sch.Field(0))
 	u.addedNameToID[fullName] = sch.Field(0).ID
+	if parentID != TableRootID {
+		u.parentID[sch.Field(0).ID] = parentID
+	}
 
 	return nil
 }
@@ -483,16 +516,22 @@ func (u *UpdateSchema) updateColumn(path []string, update ColumnUpdate) error {
 
 	fullName := strings.Join(path, ".")
 
-	field, ok := u.findField(fullName)
-	if !ok {
-		return fmt.Errorf("field not found: %s", fullName)
+	field, parentID, addedIndex, isAdded := u.findAddedField(fullName)
+	if !isAdded {
+		var ok bool
+		field, ok = u.findField(fullName)
+		if !ok {
+			return fmt.Errorf("field not found: %s", fullName)
+		}
+		parentID = u.findParentID(field.ID)
+		if pending, ok := u.updates[parentID][field.ID]; ok {
+			field = pending
+		}
 	}
 
 	if u.isDeleted(field.ID) {
 		return fmt.Errorf("field that has been deleted cannot be updated: %s", fullName)
 	}
-
-	parentID := u.findParentID(field.ID)
 
 	if update.Name.Valid {
 		if update.Name.Val == "" {
@@ -504,19 +543,19 @@ func (u *UpdateSchema) updateColumn(path []string, update ColumnUpdate) error {
 
 		newFullName := strings.Join(append(slices.Clone(path[:len(path)-1]), update.Name.Val), ".")
 		if existingField, ok := u.findField(newFullName); ok {
-			if !u.isDeleted(existingField.ID) {
+			if existingField.ID != field.ID && !u.isDeleted(existingField.ID) {
 				return fmt.Errorf("field already exists: %s", newFullName)
 			}
 		}
 
 		for _, add := range u.adds[parentID] {
-			if add.Name == update.Name.Val {
+			if add.ID != field.ID && u.sameName(add.Name, update.Name.Val) {
 				return fmt.Errorf("cannot rename field to added field: %s", newFullName)
 			}
 		}
 
 		for _, upd := range u.updates[parentID] {
-			if upd.Name == update.Name.Val && upd.ID != field.ID {
+			if upd.ID != field.ID && u.sameName(upd.Name, update.Name.Val) {
 				return fmt.Errorf("cannot rename field to renamed field: %s", newFullName)
 			}
 		}
@@ -547,7 +586,8 @@ func (u *UpdateSchema) updateColumn(path []string, update ColumnUpdate) error {
 
 	if update.Required.Valid {
 		if field.Required != update.Required.Val {
-			if !u.allowIncompatibleChanges && update.Required.Val {
+			if !u.allowIncompatibleChanges && update.Required.Val &&
+				(!isAdded || field.InitialDefault == nil) {
 				return fmt.Errorf("cannot change column nullability from optional to required: %s", fullName)
 			}
 		}
@@ -555,7 +595,7 @@ func (u *UpdateSchema) updateColumn(path []string, update ColumnUpdate) error {
 
 	if update.WriteDefault.Valid {
 		if update.WriteDefault.Val == nil {
-			if field.Required && !u.allowIncompatibleChanges {
+			if (field.Required || (update.Required.Valid && update.Required.Val)) && !u.allowIncompatibleChanges {
 				return fmt.Errorf("cannot change default value of required column to nil: %s", fullName)
 			}
 		} else {
@@ -570,14 +610,7 @@ func (u *UpdateSchema) updateColumn(path []string, update ColumnUpdate) error {
 		}
 	}
 
-	if _, ok := u.updates[parentID]; !ok {
-		u.updates[parentID] = make(map[int]iceberg.NestedField)
-	}
-
-	updatedField, ok := u.updates[parentID][field.ID]
-	if !ok {
-		updatedField = field
-	}
+	updatedField := field
 	if update.Name.Valid {
 		updatedField.Name = update.Name.Val
 	}
@@ -599,7 +632,25 @@ func (u *UpdateSchema) updateColumn(path []string, update ColumnUpdate) error {
 	if update.Doc.Valid {
 		updatedField.Doc = update.Doc.Val
 	}
-	u.updates[parentID][field.ID] = updatedField
+	if isAdded {
+		// Added fields are appended after the visitor processes the base schema.
+		// Mutating the staged add avoids losing updates to a field the visitor
+		// never encounters in the original schema.
+		u.adds[parentID][addedIndex] = updatedField
+		if update.Name.Valid {
+			for name, id := range u.addedNameToID {
+				if id == field.ID {
+					delete(u.addedNameToID, name)
+				}
+			}
+			u.addedNameToID[strings.Join(append(slices.Clone(path[:len(path)-1]), updatedField.Name), ".")] = field.ID
+		}
+	} else {
+		if _, ok := u.updates[parentID]; !ok {
+			u.updates[parentID] = make(map[int]iceberg.NestedField)
+		}
+		u.updates[parentID][field.ID] = updatedField
+	}
 
 	return nil
 }
@@ -650,13 +701,15 @@ func (u *UpdateSchema) MoveAfter(path, relativeTo []string) *UpdateSchema {
 }
 
 func (u *UpdateSchema) findFieldForMove(name string) (int, bool) {
+	if field, _, _, ok := u.findAddedField(name); ok {
+		return field.ID, true
+	}
 	field, ok := u.findField(name)
 	if ok {
 		return field.ID, true
 	}
-	id, ok := u.addedNameToID[name]
 
-	return id, ok
+	return 0, false
 }
 
 func (u *UpdateSchema) moveColumn(op MoveOp, path []string, relativeTo []string) error {
@@ -865,6 +918,9 @@ func (u *UpdateSchema) unionAddColumn(path []string, newField iceberg.NestedFiel
 	}
 	u.adds[parentID] = append(u.adds[parentID], sch.Field(0))
 	u.addedNameToID[fullName] = sch.Field(0).ID
+	if parentID != TableRootID {
+		u.parentID[sch.Field(0).ID] = parentID
+	}
 
 	return nil
 }
