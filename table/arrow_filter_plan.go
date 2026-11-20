@@ -464,11 +464,11 @@ type missingNestedInitialDefaultVisitor struct {
 	fileSchema *iceberg.Schema
 }
 
-func (missingNestedInitialDefaultVisitor) VisitTrue() bool                 { return false }
-func (missingNestedInitialDefaultVisitor) VisitFalse() bool                { return false }
-func (missingNestedInitialDefaultVisitor) VisitNot(child bool) bool        { return child }
-func (missingNestedInitialDefaultVisitor) VisitAnd(left, right bool) bool  { return left || right }
-func (missingNestedInitialDefaultVisitor) VisitOr(left, right bool) bool   { return left || right }
+func (missingNestedInitialDefaultVisitor) VisitTrue() bool                { return false }
+func (missingNestedInitialDefaultVisitor) VisitFalse() bool               { return false }
+func (missingNestedInitialDefaultVisitor) VisitNot(child bool) bool       { return child }
+func (missingNestedInitialDefaultVisitor) VisitAnd(left, right bool) bool { return left || right }
+func (missingNestedInitialDefaultVisitor) VisitOr(left, right bool) bool  { return left || right }
 func (missingNestedInitialDefaultVisitor) VisitUnbound(iceberg.UnboundPredicate) bool {
 	return false
 }
