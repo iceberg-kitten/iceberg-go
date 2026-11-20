@@ -122,6 +122,17 @@ var lzseed = maphash.MakeSeed()
 
 type literalSet map[any]struct{ orig Literal }
 
+// Keep the hashed byte-backed literal families in distinct map-key types.
+// Geo keys also include the full geometry/geography type (including CRS and
+// algorithm), because identical bound bytes do not imply literal equality.
+type binaryLiteralKey uint64
+type fixedLiteralKey uint64
+type variantLiteralKey uint64
+type geoLiteralKey struct {
+	hash uint64
+	typ  Type
+}
+
 // variantKey hashes the metadata and value bytes that VariantLiteral.Equals
 // compares. It must hash exactly what Equals compares: if Equals changes (e.g.
 // to logical equality), this key has to change with it.
@@ -158,15 +169,15 @@ func newLiteralSet(vals ...Literal) Set[Literal] {
 func (l literalSet) addliteral(v Literal) {
 	switch v := v.(type) {
 	case FixedLiteral:
-		l[maphash.Bytes(lzseed, []byte(v))] = struct{ orig Literal }{v}
+		l[fixedLiteralKey(maphash.Bytes(lzseed, []byte(v)))] = struct{ orig Literal }{v}
 	case BinaryLiteral:
-		l[maphash.Bytes(lzseed, []byte(v))] = struct{ orig Literal }{v}
+		l[binaryLiteralKey(maphash.Bytes(lzseed, []byte(v)))] = struct{ orig Literal }{v}
 	case GeoLiteral:
 		// GeoLiteral holds a []byte, so it cannot be used as a map key directly.
-		l[maphash.Bytes(lzseed, v.Value())] = struct{ orig Literal }{v}
+		l[geoLiteralKey{hash: maphash.Bytes(lzseed, v.Value()), typ: v.Type()}] = struct{ orig Literal }{v}
 	case VariantLiteral:
 		// VariantLiteral holds []byte buffers, so it cannot be used as a map key directly.
-		l[variantKey(v)] = struct{ orig Literal }{v}
+		l[variantLiteralKey(variantKey(v))] = struct{ orig Literal }{v}
 	default:
 		l[v] = struct{ orig Literal }{}
 	}
@@ -181,28 +192,28 @@ func (l literalSet) Add(lits ...Literal) {
 func (l literalSet) Contains(lit Literal) bool {
 	switch lit := lit.(type) {
 	case BinaryLiteral:
-		v, ok := l[maphash.Bytes(lzseed, []byte(lit))]
+		v, ok := l[binaryLiteralKey(maphash.Bytes(lzseed, []byte(lit)))]
 		if !ok {
 			return false
 		}
 
 		return lit.Equals(v.orig)
 	case FixedLiteral:
-		v, ok := l[maphash.Bytes(lzseed, []byte(lit))]
+		v, ok := l[fixedLiteralKey(maphash.Bytes(lzseed, []byte(lit)))]
 		if !ok {
 			return false
 		}
 
 		return lit.Equals(v.orig)
 	case GeoLiteral:
-		v, ok := l[maphash.Bytes(lzseed, lit.Value())]
+		v, ok := l[geoLiteralKey{hash: maphash.Bytes(lzseed, lit.Value()), typ: lit.Type()}]
 		if !ok {
 			return false
 		}
 
 		return lit.Equals(v.orig)
 	case VariantLiteral:
-		v, ok := l[variantKey(lit)]
+		v, ok := l[variantLiteralKey(variantKey(lit))]
 		if !ok {
 			return false
 		}
