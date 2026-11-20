@@ -91,6 +91,18 @@ func TestScanNestedInitialDefaultRespectsParentValidity(t *testing.T) {
 			if !requiredParent {
 				require.Equal(t, []int64{2}, filterIDs(iceberg.IsNull(country)))
 				require.Equal(t, []int64{1}, filterIDs(iceberg.NotNull(country)))
+
+				// A merge-on-read delete must use the defaulted child as its
+				// row predicate, while retaining the row with a null parent.
+				tx = tbl.NewTransaction()
+				require.NoError(t, tx.SetProperties(iceberg.Properties{
+					table.WriteDeleteModeKey: table.WriteModeMergeOnRead,
+				}))
+				tbl, err = tx.Commit(t.Context())
+				require.NoError(t, err)
+				tbl, err = tbl.Delete(t.Context(), iceberg.EqualTo(country, "DE"), nil)
+				require.NoError(t, err)
+				require.Equal(t, []int64{2}, filterIDs(iceberg.AlwaysTrue{}))
 			}
 		})
 	}
