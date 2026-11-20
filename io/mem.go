@@ -344,18 +344,41 @@ func (fi *memFileInfo) IsDir() bool        { return fi.isDir }
 func (fi *memFileInfo) Sys() any           { return nil }
 
 type memWriter struct {
-	fs   *MemFS
-	name string
-	ctx  context.Context
-	buf  bytes.Buffer
+	fs     *MemFS
+	name   string
+	ctx    context.Context
+	buf    bytes.Buffer
+	closed bool
 }
 
-func (w *memWriter) Write(p []byte) (int, error)         { return w.buf.Write(p) }
-func (w *memWriter) ReadFrom(r io.Reader) (int64, error) { return w.buf.ReadFrom(r) }
+func (w *memWriter) Write(p []byte) (int, error) {
+	if w.closed {
+		return 0, fs.ErrClosed
+	}
+
+	return w.buf.Write(p)
+}
+
+func (w *memWriter) ReadFrom(r io.Reader) (int64, error) {
+	if w.closed {
+		return 0, fs.ErrClosed
+	}
+
+	return w.buf.ReadFrom(r)
+}
+
 func (w *memWriter) Close() error {
+	if w.closed {
+		return fs.ErrClosed
+	}
 	if err := w.ctx.Err(); err != nil {
 		return err
 	}
+	if err := w.fs.WriteFile(w.ctx, w.name, w.buf.Bytes()); err != nil {
+		return err
+	}
 
-	return w.fs.WriteFile(w.ctx, w.name, w.buf.Bytes())
+	w.closed = true
+
+	return nil
 }
