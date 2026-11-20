@@ -1902,6 +1902,22 @@ func (s *recordSink) handOff() taskCredits {
 	return s.credits
 }
 
+// fullPhysicalReadSchema is a conservative fallback for nested initial-default
+// filters. A pruned projection might omit every old child of the containing
+// struct, losing the parent's null bitmap. Reading the complete physical
+// schema preserves that validity so logical defaults can be applied correctly.
+func fullPhysicalReadSchema(rdr tblutils.FileReader, invariants *arrowScanInvariants) (*iceberg.Schema, error) {
+	physical, err := rdr.Schema()
+	if err != nil {
+		return nil, err
+	}
+	return ArrowSchemaToIcebergWithOptions(physical, ArrowToIcebergOptions{
+		NameMapping: invariants.nameMapping,
+		TableSchema: invariants.tableSchema,
+		TableProperties: invariants.tableProperties,
+	})
+}
+
 func (as *arrowScan) prepareToRead(
 	ctx context.Context,
 	file iceberg.DataFile,
@@ -2856,6 +2872,13 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 	if err != nil {
 		return err
 	}
+	if needsLogicalDefaultFilter {
+		iceSchema, err = fullPhysicalReadSchema(rdr, invariants)
+		if err != nil {
+			return err
+		}
+		colIndices = nil
+	}
 	if task.Value.Residual == nil && !needsLogicalDefaultFilter {
 		filterPlans, err = as.cachedFileFilterPlans(
 			iceSchema, task.Value.File.FileFormat() == iceberg.ParquetFile)
@@ -3089,6 +3112,13 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 	needsLogicalDefaultFilter, err := filterHasMissingNestedInitialDefault(as.boundRowFilter, iceSchema)
 	if err != nil {
 		return err
+	}
+	if needsLogicalDefaultFilter {
+		iceSchema, err = fullPhysicalReadSchema(rdr, invariants)
+		if err != nil {
+			return err
+		}
+		colIndices = nil
 	}
 	if !needsLogicalDefaultFilter {
 		filterPlans, err = as.cachedFileFilterPlans(
