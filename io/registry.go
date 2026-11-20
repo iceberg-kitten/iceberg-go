@@ -24,6 +24,7 @@ import (
 	"maps"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/apache/iceberg-go/internal/schemes"
@@ -172,9 +173,25 @@ func schemeRegistrationHint(scheme string) string {
 }
 
 func (r *Registry) inferFileIOFromScheme(ctx context.Context, path string, props map[string]string) (IO, error) {
-	parsed, err := url.Parse(path)
-	if err != nil {
-		return nil, err
+	// Native paths are not URLs: parsing them can reject literal percent
+	// signs or reinterpret percent escapes, question marks, and fragments.
+	// Parse only recognized schemes and explicit authority-style URIs.
+	parsed := &url.URL{Path: path}
+	colon := strings.IndexByte(path, ':')
+	separator := strings.IndexAny(path, `/\`)
+	if colon >= 0 && (separator < 0 || colon < separator) {
+		scheme := strings.ToLower(path[:colon])
+		r.mu.RLock()
+		_, registered := r.factories[scheme]
+		r.mu.RUnlock()
+		if registered || scheme == "file" || schemes.BackendFor(scheme) != "" ||
+			strings.HasPrefix(path[colon+1:], "//") {
+			var err error
+			parsed, err = url.Parse(path)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	r.mu.RLock()
