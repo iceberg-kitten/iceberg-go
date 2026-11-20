@@ -1912,8 +1912,8 @@ func fullPhysicalReadSchema(rdr tblutils.FileReader, invariants *arrowScanInvari
 		return nil, err
 	}
 	return ArrowSchemaToIcebergWithOptions(physical, ArrowToIcebergOptions{
-		NameMapping: invariants.nameMapping,
-		TableSchema: invariants.tableSchema,
+		NameMapping:     invariants.nameMapping,
+		TableSchema:     invariants.tableSchema,
 		TableProperties: invariants.tableProperties,
 	})
 }
@@ -3044,7 +3044,7 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		pipeline = append(pipeline, func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
 			defer r.Release()
 			return ToRequestedSchema(ctx, outputSchema, inputSchema, r, SchemaOptions{
-				UseLargeTypes: as.useLargeTypes,
+				UseLargeTypes:   as.useLargeTypes,
 				TableProperties: invariants.tableProperties,
 			})
 		})
@@ -3165,7 +3165,7 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 			defer r.Release()
 			return ToRequestedSchema(ctx, logicalWithPos, physicalWithPos, r, SchemaOptions{
 				IncludeFieldIDs: true,
-				UseLargeTypes: as.useLargeTypes,
+				UseLargeTypes:   as.useLargeTypes,
 				TableProperties: invariants.tableProperties,
 			})
 		})
