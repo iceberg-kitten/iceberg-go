@@ -44,11 +44,11 @@ import (
 // pruning but have no exact row-level evaluator in iceberg-go.
 type bboxMutationFilterVisitor struct{}
 
-func (bboxMutationFilterVisitor) VisitTrue() bool                  { return false }
-func (bboxMutationFilterVisitor) VisitFalse() bool                 { return false }
-func (bboxMutationFilterVisitor) VisitNot(child bool) bool         { return child }
-func (bboxMutationFilterVisitor) VisitAnd(left, right bool) bool   { return left || right }
-func (bboxMutationFilterVisitor) VisitOr(left, right bool) bool    { return left || right }
+func (bboxMutationFilterVisitor) VisitTrue() bool                { return false }
+func (bboxMutationFilterVisitor) VisitFalse() bool               { return false }
+func (bboxMutationFilterVisitor) VisitNot(child bool) bool       { return child }
+func (bboxMutationFilterVisitor) VisitAnd(left, right bool) bool { return left || right }
+func (bboxMutationFilterVisitor) VisitOr(left, right bool) bool  { return left || right }
 func (bboxMutationFilterVisitor) VisitUnbound(pred iceberg.UnboundPredicate) bool {
 	return isBBoxMutationPredicate(pred.Op())
 }
